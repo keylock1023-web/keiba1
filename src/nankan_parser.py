@@ -64,6 +64,75 @@ class NankanFetchError(RuntimeError):
     """南関出馬表ページの取得・パース失敗時の原因明示例外."""
 
 
+_BROWSER_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+    "Referer": "https://www.nankankeiba.com/",
+}
+
+_NANKAN_VENUE_CODE_MAP: dict[str, str] = {
+    "18": "浦和",
+    "19": "船橋",
+    "20": "大井",
+    "21": "川崎",
+}
+
+
+def _http_get_nankan(url: str, timeout: int = 15, retries: int = 2) -> requests.Response:
+    """南関公式ページへブラウザ互換ヘッダ付きで安全にHTTP GETする（一時通信エラー時のみ再試行）."""
+    last_exc: Exception | None = None
+    for attempt in range(max(retries, 1)):
+        try:
+            resp = requests.get(url, headers=_BROWSER_HEADERS, timeout=timeout)
+            if resp.status_code == 200 or attempt + 1 >= retries:
+                return resp
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(0.5)
+    assert last_exc is not None
+    raise last_exc
+
+
+def fetch_today_nankan_races(timeout: int = 15) -> list[dict[str, str]]:
+    """南関公式トップから現在公開中のレース一覧（日付・競馬場・R・URL）を取得する."""
+    try:
+        resp = _http_get_nankan("https://www.nankankeiba.com/", timeout=timeout, retries=2)
+    except Exception as exc:
+        raise NankanFetchError(f"南関公式トップへの接続に失敗しました ({type(exc).__name__}): {exc}") from exc
+    if resp.status_code != 200:
+        raise NankanFetchError(f"南関公式トップから HTTP {resp.status_code} が返却されました。")
+
+    text = _decode_nankan_html(resp.content)
+    # トップページの開催中レースリンク (/analyze_top/, /uma_shosai/, /syutsuba/) から16桁IDを抽出
+    ids = set(
+        re.findall(
+            r"/(?:analyze_top|uma_shosai|syutsuba)/(20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:18|19|20|21)\d{4}(?:0[1-9]|1[0-2]))\.do",
+            text,
+        )
+    )
+    # 新しい開催日を上に、同日内は 1R → 12R 昇順に並べる
+    ordered_ids = sorted(ids, key=lambda r: (r[0:8], r[8:10], -int(r[14:16])), reverse=True)
+    races: list[dict[str, str]] = []
+    for rid in ordered_ids:
+        yyyy, mm, dd = rid[0:4], rid[4:6], rid[6:8]
+        vcode = rid[8:10]
+        rno = int(rid[14:16])
+        venue = _NANKAN_VENUE_CODE_MAP.get(vcode, vcode)
+        races.append(
+            {
+                "race_id": rid,
+                "label": f"{yyyy}-{mm}-{dd} {venue} {rno}R",
+                "url": f"https://www.nankankeiba.com/uma_shosai/{rid}.do",
+            }
+        )
+    return races
+
+
 def normalize_nankan_uma_shosai_url(url_or_race_id: str) -> tuple[str, str]:
     """スマホ版URL (/sp/...)・出馬表 (/syutsuba/...)・オッズ (/odds/...)・16桁IDをPC版出走馬詳細URLへ自動変換する."""
     cleaned = url_or_race_id.strip()
@@ -77,15 +146,22 @@ def normalize_nankan_uma_shosai_url(url_or_race_id: str) -> tuple[str, str]:
         if cleaned.isdigit() or "nankankeiba.com" in cleaned:
             return f"https://www.nankankeiba.com/uma_shosai/{race_id}.do", race_id
 
+    # 14桁の開催日一覧URL (/program/20261203201304.do) を貼ってしまった場合の親切ガイド
+    if "nankankeiba.com" in cleaned and re.search(r"/program/(20\d{12})\.do", cleaned):
+        raise NankanFetchError(
+            "入力されたURLは「開催日のレース一覧ページ（14桁）」です。"
+            "1R〜12Rのいずれかのレースを開いたURL（16桁）を貼るか、上の「開催中レース一覧を取得」ボタンから選んでください。"
+        )
+
     if not cleaned.startswith(("http://", "https://")):
         raise NankanFetchError("URLは http:// または https:// で始まる形式（または16桁のレースID）で入力してください。")
     if "nankankeiba.com" not in cleaned:
         raise NankanFetchError(
-            "現在対応しているURLは南関東4競馬場公式（nankankeiba.com）のレースURLです。"
+            "現在対応しているURLは南関東4競馬場公式（nankankeiba.com）のレースURLです（netkeiba等には未対応です）。"
         )
     raise NankanFetchError(
         f"URLから16桁の南関レースIDを特定できませんでした（入力: {cleaned}）。"
-        "レースの出馬表・出走馬詳細・オッズページのURLを貼り付けてください。"
+        "各レースの出馬表・出走馬詳細・オッズページのURLを貼り付けてください。"
     )
 
 
@@ -93,26 +169,17 @@ def fetch_nankan_race_html(url: str, timeout: int = 15) -> bytes:
     """指定された南関東競馬のURL（スマホ版・出馬表・オッズ等も自動変換）から出走馬詳細HTMLを取得する."""
     target_url, _ = normalize_nankan_uma_shosai_url(url)
     try:
-        resp = requests.get(
-            target_url,
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                )
-            },
-            timeout=timeout,
-        )
+        resp = _http_get_nankan(target_url, timeout=timeout, retries=2)
     except Exception as exc:
         raise NankanFetchError(
-            f"URLへの接続に失敗しました: {exc}。"
-            "ブラウザで対象ページを開き、保存したHTMLファイルをアップロードしてご利用ください。"
+            f"URLへの接続に失敗しました（{type(exc).__name__}: {exc} / 対象: {target_url}）。"
+            "クラウドサーバーからの接続が制限されている場合は、HTMLファイル読込をご利用ください。"
         ) from exc
 
     if resp.status_code != 200:
         raise NankanFetchError(
-            f"HTTP {resp.status_code} が返却されました（URL: {target_url}）。"
-            "URLが正しいか確認するか、ブラウザで保存したHTMLファイルをアップロードしてください。"
+            f"HTTP {resp.status_code} が返却されました（対象URL: {target_url}）。"
+            "URLが正しいか確認するか、HTMLファイルをアップロードしてご利用ください。"
         )
     return resp.content
 

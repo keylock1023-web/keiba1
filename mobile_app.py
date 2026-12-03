@@ -36,6 +36,8 @@ from src.nankan_parser import (
     build_live_race_features,
     fetch_nankan_all_odds,
     fetch_nankan_race_html,
+    fetch_today_nankan_races,
+    normalize_nankan_uma_shosai_url,
     parse_nankan_race_html,
 )
 from src.prediction import predict_race_with_explanations
@@ -101,7 +103,7 @@ def main() -> None:
         return
 
     st.title("🏇 梅千代の南関競馬 AI予測 & 買い目")
-    st.caption("大井・川崎・船橋・浦和 4場専用（116特徴量＋直接3着内モデル / 2025年検証 AUC 0.825）")
+    st.caption("v2.2 | 大井・川崎・船橋・浦和 4場専用（116特徴量＋直接3着内モデル / 2025年検証 AUC 0.825）")
 
     try:
         nk_artifact, ref_stats = _load_models()
@@ -109,14 +111,35 @@ def main() -> None:
         st.error(f"モデルの読み込みに失敗しました: {exc}")
         return
 
-    # --- レースURL入力セクション ---
+    # --- 開催中レースのワンタップ選択（URLコピペ不要） ---
     with st.container(border=True):
+        if st.button("📅 南関公式から開催中レース一覧を取得（URL入力不要）", use_container_width=True):
+            try:
+                with st.spinner("南関公式から開催中レース一覧を取得中..."):
+                    race_list = fetch_today_nankan_races()
+                if race_list:
+                    st.session_state["mobile_race_list"] = race_list
+                    st.success(f"{len(race_list)} レースを取得しました！下から選んでください。")
+                else:
+                    st.warning("現在公開中のレースリンクが見つかりませんでした。下のURL欄へ直接貼り付けてください。")
+            except Exception as exc_list:
+                st.error(f"開催中レース一覧の取得エラー: {exc_list}")
+
+        race_list = st.session_state.get("mobile_race_list")
+        if race_list:
+            labels = [r["label"] for r in race_list]
+            sel_label = st.selectbox("開催中レースから選ぶ", options=labels, key="mobile_race_picker")
+            picked = next(r for r in race_list if r["label"] == sel_label)
+            if st.session_state.get("_last_picked_label") != sel_label:
+                st.session_state["_last_picked_label"] = sel_label
+                st.session_state["mobile_url_input"] = picked["url"]
+
+        if "mobile_url_input" not in st.session_state:
+            st.session_state["mobile_url_input"] = "https://www.nankankeiba.com/uma_shosai/2026120320130401.do"
+
         race_url = st.text_input(
             "南関東競馬 レースURL（スマホ版・出馬表・詳細・オッズURL・16桁ID どれでもOK）",
-            value=st.session_state.get(
-                "mobile_last_url",
-                "https://www.nankankeiba.com/uma_shosai/2026120320130401.do",
-            ),
+            key="mobile_url_input",
             placeholder="https://www.nankankeiba.com/uma_shosai/2026120320130401.do",
         )
         c1, c2 = st.columns(2)
@@ -137,15 +160,21 @@ def main() -> None:
         )
 
     if run_btn:
-        st.session_state["mobile_last_url"] = race_url.strip()
+        step_label = "[1/4 出走表取得]"
+        cleaned_input = race_url.strip()
         try:
-            with st.spinner("出走表・最新オッズを取得し、AI勝率予測とSHAP解説を計算中..."):
+            with st.spinner("出走表・最新オッズを取得し、AI勝率予測と解説を計算中..."):
                 if uploaded_html is not None:
                     html_bytes = uploaded_html.getvalue()
+                    resolved_url = cleaned_input
                 else:
-                    html_bytes = fetch_nankan_race_html(race_url.strip())
+                    resolved_url, _ = normalize_nankan_uma_shosai_url(cleaned_input)
+                    html_bytes = fetch_nankan_race_html(resolved_url)
 
-                race_meta, runners_df, past_df = parse_nankan_race_html(html_bytes, source_url=race_url.strip())
+                step_label = "[2/4 出走表HTML解析]"
+                race_meta, runners_df, past_df = parse_nankan_race_html(html_bytes, source_url=resolved_url)
+
+                step_label = "[3/4 特徴量生成]"
                 live_feat = build_live_race_features(
                     race_meta=race_meta,
                     runners_df=runners_df,
@@ -154,12 +183,25 @@ def main() -> None:
                     track_condition=track_cond,
                     weather=weather,
                 )
-                pred_df, shap_details, _ = predict_race_with_explanations(
-                    live_feat,
-                    model_artifact=nk_artifact,
-                    include_shap=True,
-                    top_k_reasons=3,
-                )
+
+                step_label = "[4/4 AI勝率予測・SHAP計算]"
+                shap_warn: str | None = None
+                try:
+                    pred_df, shap_details, _ = predict_race_with_explanations(
+                        live_feat,
+                        model_artifact=nk_artifact,
+                        include_shap=True,
+                        top_k_reasons=3,
+                    )
+                except Exception as exc_shap:
+                    # クラウド環境で SHAP 計算のみ失敗した場合は勝率予測・買い目提案を止めずに続行
+                    shap_warn = f"SHAP詳細解説をスキップしました（{type(exc_shap).__name__}: {exc_shap}）"
+                    pred_df, shap_details, _ = predict_race_with_explanations(
+                        live_feat,
+                        model_artifact=nk_artifact,
+                        include_shap=False,
+                        top_k_reasons=3,
+                    )
 
                 multi_odds: dict[str, Any] | None = None
                 odds_df = None
@@ -169,7 +211,7 @@ def main() -> None:
                         multi_odds = fetch_nankan_all_odds(str(race_meta["race_id"]))
                         odds_df = multi_odds.get("win_place")
                 except Exception as exc_od:
-                    odds_err = str(exc_od)
+                    odds_err = f"{type(exc_od).__name__}: {exc_od}"
 
                 pred_df = _merge_odds_into_pred(pred_df, odds_df)
                 pred_df["paddock_status"] = PADDOCK_STATUS_DEFAULT
@@ -180,15 +222,17 @@ def main() -> None:
                     "runners_df": runners_df,
                     "pred_df": pred_df,
                     "shap_details": shap_details,
+                    "shap_warn": shap_warn,
                     "multi_odds": multi_odds,
                     "odds_err": odds_err,
                     "odds_version": 0,
                 }
         except (NankanFetchError, Exception) as exc:
-            st.error(f"取得・予測エラー: {exc}")
+            st.error(f"取得・予測エラー {step_label}: ({type(exc).__name__}) {exc}")
+            st.caption(f"入力値: `{cleaned_input}`")
             st.info(
-                "※ クラウドサーバーから nankankeiba.com への接続が一時的に制限された場合は、"
-                "上の「予備：保存したHTMLファイルから読み込む」にページHTMLをアップロードして予測できます。"
+                "※ この赤いエラー文をそのままコピーして教えていただければ、原因を即特定して修正できます。"
+                "なお、クラウドサーバーからの接続が一時制限された場合は上の「予備：HTMLファイル読込」も使えます。"
             )
             return
 
